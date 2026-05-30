@@ -1,0 +1,187 @@
+name: 🚀 Deploy WOS Backend
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# ─── Env dari GitHub Secrets ───
+env:
+  NODE_VERSION: '20'
+
+jobs:
+
+  # ══════════════════════════════════════════════
+  # JOB 1 — TEST & LINT
+  # Berjalan setiap push & pull request
+  # ══════════════════════════════════════════════
+  test:
+    name: 🧪 Test & Validate
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB:       wos_test
+          POSTGRES_USER:     postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: 📦 Install dependencies
+        run: npm ci
+
+      - name: 🔍 Check .env.example exists
+        run: |
+          if [ ! -f .env.example ]; then
+            echo "❌ .env.example tidak ditemukan!"
+            exit 1
+          fi
+          echo "✅ .env.example OK"
+
+      - name: 🔒 Check .env not committed
+        run: |
+          if [ -f .env ]; then
+            echo "❌ BAHAYA: File .env ter-commit ke repository!"
+            exit 1
+          fi
+          echo "✅ .env tidak ada di repo (aman)"
+
+      - name: 🗄️ Run database migration (test DB)
+        env:
+          DB_HOST:     localhost
+          DB_PORT:     5432
+          DB_NAME:     wos_test
+          DB_USER:     postgres
+          DB_PASSWORD: postgres
+          JWT_SECRET:  test_secret_key_minimum_32_characters_long
+        run: node src/utils/migrate.js
+
+      - name: ✅ Validate server starts
+        env:
+          DB_HOST:     localhost
+          DB_PORT:     5432
+          DB_NAME:     wos_test
+          DB_USER:     postgres
+          DB_PASSWORD: postgres
+          JWT_SECRET:  test_secret_key_minimum_32_characters_long
+          PORT:        3099
+        run: |
+          timeout 10 node src/server.js &
+          sleep 5
+          curl -f http://localhost:3099/api/health || (echo "❌ Health check failed" && exit 1)
+          echo "✅ Server OK"
+
+  # ══════════════════════════════════════════════
+  # JOB 2 — BUILD DOCKER IMAGE
+  # Hanya berjalan saat push ke main
+  # ══════════════════════════════════════════════
+  build:
+    name: 🐳 Build Docker Image
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - name: 📥 Checkout code
+        uses: actions/checkout@v4
+
+      - name: 🔑 Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: 🏷️ Set image tag
+        id: tag
+        run: |
+          SHA=$(echo $GITHUB_SHA | head -c7)
+          echo "tag=$SHA" >> $GITHUB_OUTPUT
+          echo "image=${{ secrets.DOCKERHUB_USERNAME }}/wos-backend" >> $GITHUB_OUTPUT
+
+      - name: 🐳 Build & Push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.tag.outputs.image }}:latest
+            ${{ steps.tag.outputs.image }}:${{ steps.tag.outputs.tag }}
+
+      - name: 📝 Save image tag for deploy job
+        run: echo "${{ steps.tag.outputs.tag }}" > image-tag.txt
+
+      - name: 📤 Upload tag artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-tag
+          path: image-tag.txt
+
+  # ══════════════════════════════════════════════
+  # JOB 3 — DEPLOY KE SERVER
+  # SSH ke VPS dan jalankan docker pull + restart
+  # ══════════════════════════════════════════════
+  deploy:
+    name: 🌐 Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production   # butuh approval manual jika dikonfigurasi
+
+    steps:
+      - name: 📥 Download image tag
+        uses: actions/download-artifact@v4
+        with:
+          name: image-tag
+
+      - name: 🌐 Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host:     ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key:      ${{ secrets.SSH_PRIVATE_KEY }}
+          port:     ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            set -e
+
+            echo "📥 Pulling latest image..."
+            docker pull ${{ secrets.DOCKERHUB_USERNAME }}/wos-backend:latest
+
+            echo "🔄 Restarting containers..."
+            cd /opt/wos
+            docker compose pull api
+            docker compose up -d --no-deps api
+
+            echo "⏳ Waiting for health check..."
+            sleep 8
+            curl -f http://localhost:3001/api/health || exit 1
+
+            echo "🧹 Cleaning old images..."
+            docker image prune -f
+
+            echo "✅ Deploy complete!"
+
+      - name: 📣 Notify success
+        if: success()
+        run: echo "✅ Deploy berhasil ke production — $(date)"
+
+      - name: 📣 Notify failure
+        if: failure()
+        run: echo "❌ Deploy GAGAL — cek logs di GitHub Actions"

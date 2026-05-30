@@ -1,0 +1,55 @@
+name: 🔍 PR Check
+
+on:
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  check:
+    name: 🔍 Validate Pull Request
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 📥 Checkout
+        uses: actions/checkout@v4
+
+      - name: ⚙️ Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: 📦 Install dependencies
+        run: npm ci
+
+      - name: 🔒 Security audit
+        run: npm audit --audit-level=high
+        continue-on-error: true
+
+      - name: 🔒 Check no secrets committed
+        run: |
+          # Cari pattern token/credential yang tidak sengaja di-commit
+          PATTERNS=("EAA[a-zA-Z0-9]" "sk-[a-zA-Z0-9]" "password123" "SECRET_KEY")
+          FOUND=0
+          for pattern in "${PATTERNS[@]}"; do
+            if grep -r "$pattern" src/ --include="*.js" 2>/dev/null | grep -v "//.*$pattern"; then
+              echo "⚠️  Possible secret found: $pattern"
+              FOUND=1
+            fi
+          done
+          if [ $FOUND -eq 1 ]; then
+            echo "❌ Possible hardcoded secrets detected! Review before merging."
+            exit 1
+          fi
+          echo "✅ No hardcoded secrets found"
+
+      - name: 📋 Check required files exist
+        run: |
+          REQUIRED=(".env.example" "README.md" "src/server.js" "src/utils/migrate.js")
+          for f in "${REQUIRED[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "❌ Required file missing: $f"
+              exit 1
+            fi
+          done
+          echo "✅ All required files present"

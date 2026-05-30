@@ -1,0 +1,79 @@
+# docker-compose.yml
+# Jalankan seluruh stack: API + PostgreSQL + pgAdmin
+# Usage: docker compose up -d
+
+version: '3.9'
+
+services:
+
+  # ─── PostgreSQL Database ───
+  postgres:
+    image: postgres:16-alpine
+    container_name: wos_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       wos_hotel
+      POSTGRES_USER:     postgres
+      POSTGRES_PASSWORD: wos_secure_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Node.js API ───
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wos_api
+    restart: unless-stopped
+    ports:
+      - "3001:3001"
+    environment:
+      NODE_ENV:           production
+      PORT:               3001
+      FRONTEND_URL:       ${FRONTEND_URL:-http://localhost:3000}
+      DB_HOST:            postgres
+      DB_PORT:            5432
+      DB_NAME:            wos_hotel
+      DB_USER:            postgres
+      DB_PASSWORD:        wos_secure_password
+      JWT_SECRET:         ${JWT_SECRET:-change_this_in_production_min32chars}
+      JWT_EXPIRES_IN:     7d
+      META_WA_TOKEN:      ${META_WA_TOKEN}
+      META_WA_PHONE_ID:   ${META_WA_PHONE_ID}
+      META_WA_VERIFY_TOKEN: ${META_WA_VERIFY_TOKEN:-wos_webhook_secret}
+      META_WA_VERSION:    v19.0
+      CLOUDINARY_CLOUD_NAME: ${CLOUDINARY_CLOUD_NAME}
+      CLOUDINARY_API_KEY:    ${CLOUDINARY_API_KEY}
+      CLOUDINARY_API_SECRET: ${CLOUDINARY_API_SECRET}
+      HOTEL_NAME:         ${HOTEL_NAME:-Grand Paradise Hotel}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - uploads_data:/app/uploads
+
+  # ─── pgAdmin (Database UI — opsional) ───
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: wos_pgadmin
+    restart: unless-stopped
+    environment:
+      PGADMIN_DEFAULT_EMAIL:    admin@hotel.com
+      PGADMIN_DEFAULT_PASSWORD: admin123
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    profiles:
+      - tools   # aktifkan dengan: docker compose --profile tools up -d
+
+volumes:
+  postgres_data:
+  uploads_data:
